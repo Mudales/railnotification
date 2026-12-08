@@ -60,12 +60,15 @@ TRACK_MAX_MINUTES = 45
 TRACK_LIVE_PERIOD = 3600
 MAX_TRACK_BUTTONS = 6
 MAX_TRACKS_PER_CHAT = 3
-# Warn this long before a followed bus reaches the stop: 3 minutes' notice,
-# plus 2 because the feed can report that late.
-ALERT_LEAD_MINUTES = 3 + 2
+# Minutes of notice before a followed bus reaches the stop. The default applies
+# without any tap; the others are buttons on the countdown message.
+ALERT_CHOICES = (3, 5, 10)
+DEFAULT_ALERT_MINUTES = 3
+# The feed can report this late, so the alert fires that much earlier.
+FEED_LAG_MINUTES = 2
 
-# (chat_id, trip_id, vehicle_ref) of every bus currently being followed.
-_tracks = set()
+# (chat_id, trip_id, vehicle_ref) -> state of every bus currently being followed.
+_tracks = {}
 _tracks_lock = threading.Lock()
 
 
@@ -358,7 +361,12 @@ def follow_bus(chat_id, stop_code, trip_id, vehicle_ref):
             return "📍 Already following that bus."
         if sum(1 for k in _tracks if k[0] == chat_id) >= MAX_TRACKS_PER_CHAT:
             return f"📍 Already following {MAX_TRACKS_PER_CHAT} buses."
-        _tracks.add(key)
+        track = _tracks[key] = {
+            'stop': threading.Event(),
+            'notice': DEFAULT_ALERT_MINUTES,
+            'alerted': False,
+            'status_id': None,
+        }
 
     try:
         lat, lon = vehicle['point']
@@ -366,52 +374,94 @@ def follow_bus(chat_id, stop_code, trip_id, vehicle_ref):
     except Exception as e:
         print(f"Could not start live location: {e}")
         with _tracks_lock:
-            _tracks.discard(key)
+            _tracks.pop(key, None)
         return "❌ Could not start the live map."
 
     threading.Thread(
         target=_follow_loop,
         args=(chat_id, sent.message_id, stop_code, trip_id, vehicle_ref,
-              vehicle['line'], key, vehicle['point'], vehicle['eta']),
+              key, track, vehicle),
         daemon=True,
     ).start()
-
-    return (f"📍 Following line <b>{esc(vehicle['line'])}</b> on the map above. "
-            f"It updates itself until the bus reaches the stop, and I'll "
-            f"alert you when it is about {ALERT_LEAD_MINUTES} min away.")
+    # The countdown message the thread sends is the confirmation.
+    return None
 
 
-def _follow_loop(chat_id, message_id, stop_code, trip_id, vehicle_ref, line, key,
-                 start_point, eta):
+def track_markup(notice):
+    markup = InlineKeyboardMarkup()
+    markup.row(*(InlineKeyboardButton(
+        f"{'✅' if m == notice else '🔔'} {m} min", callback_data=f"a|{m}")
+        for m in ALERT_CHOICES))
+    markup.row(InlineKeyboardButton('⏹ Stop following', callback_data='x|'))
+    return markup
+
+
+def minutes_left(eta):
+    now = datetime.datetime.now(curlbus_req.ISRAEL_TZ)
+    return (eta - now).total_seconds() / 60
+
+
+def countdown_text(line, stop_code, vehicle, notice, seen_at):
+    eta = vehicle['eta']
+    if eta is None:
+        due = "no arrival time"
+    else:
+        left = minutes_left(eta)
+        due = f"<b>{round(left)} min</b>" if left >= 1 else "<b>now</b>"
+        due += f" ({eta.strftime('%H:%M')})"
+    if vehicle['distance_km'] is not None:
+        due += f" · {vehicle['distance_km']:.1f} km"
+    return (f"🚌 Line <b>{esc(line)}</b> → stop {esc(stop_code)}\n"
+            f"{due}\n"
+            f"<i>alert {notice} min before · feed read {seen_at}</i>")
+
+
+def _follow_loop(chat_id, message_id, stop_code, trip_id, vehicle_ref, key,
+                 track, vehicle):
     deadline = time.monotonic() + TRACK_MAX_MINUTES * 60
+    line = vehicle['line']
     # The pin already sits on the starting point, so only a move needs sending.
-    last_point = start_point
+    last_point = vehicle['point']
+    seen_at = now_hhmmss()
     ending = f"⏱ Stopped following line {line} after {TRACK_MAX_MINUTES} minutes."
 
     try:
-        alerted = False
-        while time.monotonic() < deadline:
-            # Checked against the last ETA we got, so a feed outage can't
-            # swallow the alert; a failed send is retried on the next poll.
-            if not alerted and eta is not None:
-                left = (eta - datetime.datetime.now(curlbus_req.ISRAEL_TZ)
-                        ).total_seconds() / 60
-                if left <= ALERT_LEAD_MINUTES:
-                    due = (f"in about {round(left)} min" if left >= 1
-                           else "now")
-                    try:
-                        bot.send_message(
-                            chat_id,
-                            f"⏰ Line {line} is due at stop {stop_code} {due}. "
-                            "The feed can lag ~2 min, so it may be closer.")
-                        alerted = True
-                    except Exception as e:
-                        print(f"follow {line}: could not send the alert: {e}")
+        while time.monotonic() < deadline and not track['stop'].is_set():
+            # Both run off the last answer we got, so a feed outage can't stop
+            # the countdown or swallow the alert; failures retry next poll.
+            notice = track['notice']
+            text = countdown_text(line, stop_code, vehicle, notice, seen_at)
+            try:
+                if track['status_id'] is None:
+                    track['status_id'] = bot.send_message(
+                        chat_id, text, parse_mode='HTML',
+                        reply_markup=track_markup(notice)).message_id
+                else:
+                    send_or_edit(chat_id, track['status_id'], text,
+                                 track_markup(notice))
+            except Exception as e:
+                print(f"follow {line}: could not update the countdown: {e}")
 
-            time.sleep(TRACK_POLL_SECONDS)
+            eta = vehicle['eta']
+            if (not track['alerted'] and eta is not None
+                    and minutes_left(eta) <= notice + FEED_LAG_MINUTES):
+                left = minutes_left(eta)
+                due = f"in about {round(left)} min" if left >= 1 else "now"
+                try:
+                    bot.send_message(
+                        chat_id,
+                        f"⏰ Line {line} is due at stop {stop_code} {due}. "
+                        f"The feed can lag ~{FEED_LAG_MINUTES} min, so it may "
+                        "be closer.")
+                    track['alerted'] = True
+                except Exception as e:
+                    print(f"follow {line}: could not send the alert: {e}")
+
+            if track['stop'].wait(TRACK_POLL_SECONDS):
+                break
 
             try:
-                vehicle = curlbus_req.find_vehicle(stop_code, trip_id, vehicle_ref)
+                fresh = curlbus_req.find_vehicle(stop_code, trip_id, vehicle_ref)
             except curlbus_req.CurlbusError as e:
                 # A blip in a third-party service should not end the follow.
                 print(f"follow {line}: {e}")
@@ -421,12 +471,13 @@ def _follow_loop(chat_id, message_id, stop_code, trip_id, vehicle_ref, line, key
                 ending = f"❌ Stopped following line {line} - something broke."
                 break
 
-            if vehicle is None:
+            if fresh is None:
                 ending = (f"🏁 Line {line} is no longer listed at the stop "
                           "- it has most likely arrived.")
                 break
 
-            eta = vehicle['eta'] or eta
+            vehicle = dict(fresh, eta=fresh['eta'] or vehicle['eta'])
+            seen_at = now_hhmmss()
             point = vehicle['point']
             # Positions in the feed go stale; re-sending the same one would
             # just make Telegram complain.
@@ -450,9 +501,17 @@ def _follow_loop(chat_id, message_id, stop_code, trip_id, vehicle_ref, line, key
         except Exception as e:
             print(f"follow {line}: could not stop live location: {e}")
         with _tracks_lock:
-            _tracks.discard(key)
+            _tracks.pop(key, None)
         try:
-            bot.send_message(chat_id, ending)
+            stopped = track['stop'].is_set()
+            if stopped:
+                ending = f"⏹ Stopped following line {line}."
+            # Replacing the countdown also removes its buttons.
+            if track['status_id'] is not None:
+                send_or_edit(chat_id, track['status_id'], esc(ending))
+            # A new message notifies; no need when the user pressed stop.
+            if not stopped:
+                bot.send_message(chat_id, ending)
         except Exception as e:
             print(f"follow {line}: could not send the closing note: {e}")
 
@@ -489,8 +548,9 @@ def send_welcome(message):
         "route. No 📍 means the time comes from the timetable.\n"
         "🔄 under a reply fetches it again, and 📍 Follow puts the bus on a "
         "live Telegram map that moves by itself until it reaches the stop. "
-        f"A followed bus also sends an alert about {ALERT_LEAD_MINUTES} "
-        "minutes before it is due.</i>",
+        "Following also shows a live countdown and alerts you "
+        f"{DEFAULT_ALERT_MINUTES} minutes before the bus is due (change or "
+        "stop it with the buttons under the countdown).</i>",
         parse_mode='HTML',
         reply_markup=gen_reply_keyboard(message.from_user.id)
     )
@@ -677,7 +737,47 @@ def handle_follow(call):
         print(f"Unexpected error starting follow: {e}")
         note = "❌ Could not start the live map."
 
-    bot.send_message(call.message.chat.id, note, parse_mode='HTML')
+    if note:
+        bot.send_message(call.message.chat.id, note, parse_mode='HTML')
+
+
+def find_track(chat_id, status_id):
+    with _tracks_lock:
+        for key, track in _tracks.items():
+            if key[0] == chat_id and track['status_id'] == status_id:
+                return track
+    return None
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or '')[:2] in ('a|', 'x|'))
+@restricted_access
+def handle_track_button(call):
+    chat_id, message_id = call.message.chat.id, call.message.message_id
+    kind, _, value = call.data.partition('|')
+    track = find_track(chat_id, message_id)
+
+    if track is None:
+        # Left over from before a restart.
+        bot.answer_callback_query(call.id, "That follow has already ended.")
+        return
+
+    if kind == 'x':
+        track['stop'].set()
+        bot.answer_callback_query(call.id, "Stopped.")
+        return
+
+    if value not in map(str, ALERT_CHOICES):
+        bot.answer_callback_query(call.id, "That button is out of date.")
+        return
+
+    notice = int(value)
+    if notice == track['notice']:
+        bot.answer_callback_query(call.id, f"Already set to {notice} min.")
+        return
+    track['notice'], track['alerted'] = notice, False
+    bot.answer_callback_query(call.id, f"Alert set to {notice} min before.")
+    bot.edit_message_reply_markup(chat_id, message_id,
+                                  reply_markup=track_markup(notice))
 
 
 @bot.message_handler(func=lambda message: True)

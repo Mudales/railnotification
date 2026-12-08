@@ -96,10 +96,11 @@ python bot.py
    bypassing the cache
 10. Buses with a live position also get a `📍 Follow` button. Tapping it sends a
     Telegram **live location** - Telegram draws the map itself and the pin moves
-    on its own until the bus reaches the stop. A followed bus also sends one
-    alert message when its ETA drops to `ALERT_LEAD_MINUTES` (5: 3 minutes'
-    notice plus 2 for feed delay). Up to `MAX_TRACK_BUTTONS` (6) buses get a
-    Follow button
+    on its own until the bus reaches the stop. One tap also gives a countdown
+    message (minutes, distance) and an alert `DEFAULT_ALERT_MINUTES` (3) before
+    arrival, sent `FEED_LAG_MINUTES` (2) earlier because the feed lags. The
+    countdown has buttons to change the notice (3 / 5 / 10) or stop following.
+    Up to `MAX_TRACK_BUTTONS` (6) buses get a Follow button
 
 ### Following a bus
 

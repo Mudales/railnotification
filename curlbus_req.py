@@ -271,7 +271,7 @@ def find_vehicle(stop_code, trip_id, vehicle_ref, use_cache=False):
 
     This reads the raw visits rather than get_stop()'s list, so neither the
     time window nor the duplicate filtering can hide the bus being followed.
-    Returns a dict with line/eta/minutes/point, or None once the bus is gone
+    Returns a dict with line/eta/minutes/point/distance_km, or None once the bus is gone
     from the feed - which is the signal that it has passed the stop.
     """
     stop_code = str(stop_code).strip()
@@ -282,6 +282,8 @@ def find_vehicle(stop_code, trip_id, vehicle_ref, use_cache=False):
     if raw_visits is None:
         raw_visits = next(iter(visits.values()), [])
 
+    stop_point = _point((payload.get('stop_info') or {}).get('location'))
+
     for visit in raw_visits:
         if (visit.get('trip_id') == trip_id
                 and visit.get('vehicle_ref') == vehicle_ref):
@@ -289,11 +291,14 @@ def find_vehicle(stop_code, trip_id, vehicle_ref, use_cache=False):
             minutes = None
             if eta is not None:
                 minutes = max(0, int(round((eta - _now()).total_seconds() / 60)))
+            point = _point(visit.get('location'))
             return {
                 'line': str(visit.get('line_name') or ''),
                 'eta': eta,
                 'minutes': minutes,
-                'point': _point(visit.get('location')),
+                'point': point,
+                'distance_km': (_haversine_km(point, stop_point)
+                                if point and stop_point else None),
             }
     return None
 
