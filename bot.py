@@ -58,8 +58,11 @@ FAV_PREFIX = '⭐ '
 TRACK_POLL_SECONDS = 25
 TRACK_MAX_MINUTES = 45
 TRACK_LIVE_PERIOD = 3600
-MAX_TRACK_BUTTONS = 3
+MAX_TRACK_BUTTONS = 6
 MAX_TRACKS_PER_CHAT = 3
+# Warn this long before a followed bus reaches the stop: 3 minutes' notice,
+# plus 2 because the feed can report that late.
+ALERT_LEAD_MINUTES = 3 + 2
 
 # (chat_id, trip_id, vehicle_ref) of every bus currently being followed.
 _tracks = set()
@@ -369,23 +372,42 @@ def follow_bus(chat_id, stop_code, trip_id, vehicle_ref):
     threading.Thread(
         target=_follow_loop,
         args=(chat_id, sent.message_id, stop_code, trip_id, vehicle_ref,
-              vehicle['line'], key, vehicle['point']),
+              vehicle['line'], key, vehicle['point'], vehicle['eta']),
         daemon=True,
     ).start()
 
     return (f"📍 Following line <b>{esc(vehicle['line'])}</b> on the map above. "
-            f"It updates itself until the bus reaches the stop.")
+            f"It updates itself until the bus reaches the stop, and I'll "
+            f"alert you when it is about {ALERT_LEAD_MINUTES} min away.")
 
 
 def _follow_loop(chat_id, message_id, stop_code, trip_id, vehicle_ref, line, key,
-                 start_point):
+                 start_point, eta):
     deadline = time.monotonic() + TRACK_MAX_MINUTES * 60
     # The pin already sits on the starting point, so only a move needs sending.
     last_point = start_point
     ending = f"⏱ Stopped following line {line} after {TRACK_MAX_MINUTES} minutes."
 
     try:
+        alerted = False
         while time.monotonic() < deadline:
+            # Checked against the last ETA we got, so a feed outage can't
+            # swallow the alert; a failed send is retried on the next poll.
+            if not alerted and eta is not None:
+                left = (eta - datetime.datetime.now(curlbus_req.ISRAEL_TZ)
+                        ).total_seconds() / 60
+                if left <= ALERT_LEAD_MINUTES:
+                    due = (f"in about {round(left)} min" if left >= 1
+                           else "now")
+                    try:
+                        bot.send_message(
+                            chat_id,
+                            f"⏰ Line {line} is due at stop {stop_code} {due}. "
+                            "The feed can lag ~2 min, so it may be closer.")
+                        alerted = True
+                    except Exception as e:
+                        print(f"follow {line}: could not send the alert: {e}")
+
             time.sleep(TRACK_POLL_SECONDS)
 
             try:
@@ -404,6 +426,7 @@ def _follow_loop(chat_id, message_id, stop_code, trip_id, vehicle_ref, line, key
                           "- it has most likely arrived.")
                 break
 
+            eta = vehicle['eta'] or eta
             point = vehicle['point']
             # Positions in the feed go stale; re-sending the same one would
             # just make Telegram complain.
@@ -465,7 +488,9 @@ def send_welcome(message):
         "it is a straight line to the stop, so it can look odd on a winding "
         "route. No 📍 means the time comes from the timetable.\n"
         "🔄 under a reply fetches it again, and 📍 Follow puts the bus on a "
-        "live Telegram map that moves by itself until it reaches the stop.</i>",
+        "live Telegram map that moves by itself until it reaches the stop. "
+        f"A followed bus also sends an alert about {ALERT_LEAD_MINUTES} "
+        "minutes before it is due.</i>",
         parse_mode='HTML',
         reply_markup=gen_reply_keyboard(message.from_user.id)
     )
