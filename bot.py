@@ -66,6 +66,10 @@ ALERT_CHOICES = (3, 5, 10)
 DEFAULT_ALERT_MINUTES = 3
 # The feed can report this late, so the alert fires that much earlier.
 FEED_LAG_MINUTES = 2
+# The feed drops a bus from its stop around its ETA whether or not it has
+# really arrived (a late bus vanishes while still on the way), so a missing
+# bus is only declared arrived after being gone this long.
+MISSING_GRACE_MINUTES = 4
 
 # (chat_id, trip_id, vehicle_ref) -> state of every bus currently being followed.
 _tracks = {}
@@ -401,7 +405,7 @@ def minutes_left(eta):
     return (eta - now).total_seconds() / 60
 
 
-def countdown_text(line, stop_code, vehicle, notice, seen_at):
+def countdown_text(line, stop_code, vehicle, notice, seen_at, lost=False):
     eta = vehicle['eta']
     if eta is None:
         due = "no arrival time"
@@ -411,6 +415,8 @@ def countdown_text(line, stop_code, vehicle, notice, seen_at):
         due += f" ({eta.strftime('%H:%M')})"
     if vehicle['distance_km'] is not None:
         due += f" · {vehicle['distance_km']:.1f} km"
+    if lost:
+        due += "\n<i>not in the stop's feed right now - still watching</i>"
     return (f"🚌 Line <b>{esc(line)}</b> → stop {esc(stop_code)}\n"
             f"{due}\n"
             f"<i>alert {notice} min before · feed read {seen_at}</i>")
@@ -423,6 +429,7 @@ def _follow_loop(chat_id, message_id, stop_code, trip_id, vehicle_ref, key,
     # The pin already sits on the starting point, so only a move needs sending.
     last_point = vehicle['point']
     seen_at = now_hhmmss()
+    missing_since = None
     ending = f"⏱ Stopped following line {line} after {TRACK_MAX_MINUTES} minutes."
 
     try:
@@ -430,7 +437,8 @@ def _follow_loop(chat_id, message_id, stop_code, trip_id, vehicle_ref, key,
             # Both run off the last answer we got, so a feed outage can't stop
             # the countdown or swallow the alert; failures retry next poll.
             notice = track['notice']
-            text = countdown_text(line, stop_code, vehicle, notice, seen_at)
+            text = countdown_text(line, stop_code, vehicle, notice, seen_at,
+                                  lost=missing_since is not None)
             try:
                 if track['status_id'] is None:
                     track['status_id'] = bot.send_message(
@@ -472,9 +480,17 @@ def _follow_loop(chat_id, message_id, stop_code, trip_id, vehicle_ref, key,
                 break
 
             if fresh is None:
-                ending = (f"🏁 Line {line} is no longer listed at the stop "
-                          "- it has most likely arrived.")
-                break
+                missing_since = missing_since or time.monotonic()
+                gone = time.monotonic() - missing_since
+                if gone >= MISSING_GRACE_MINUTES * 60:
+                    km = vehicle['distance_km']
+                    seen = f" (last seen {km:.1f} km away)" if km is not None else ""
+                    ending = (f"🏁 Line {line} has been gone from the stop's "
+                              f"feed for {round(gone / 60)} min{seen} - it has "
+                              "most likely arrived.")
+                    break
+                continue
+            missing_since = None
 
             vehicle = dict(fresh, eta=fresh['eta'] or vehicle['eta'])
             seen_at = now_hhmmss()

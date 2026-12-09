@@ -111,8 +111,9 @@ every `TRACK_POLL_SECONDS` (25s) and moves the pin with
 
 The bus is identified by its `trip_id` + `vehicle_ref` pair, which stays stable
 between polls (measured: 19 of 19 vehicles kept the same pair across 40
-seconds). Following stops when the bus drops out of the feed - meaning it has
-passed the stop - or after `TRACK_MAX_MINUTES` (45), whichever comes first, and
+seconds). Following stops when the bus has been out of the feed for
+`MISSING_GRACE_MINUTES` (4) - the feed drops a bus around its ETA even when
+it is late and still on the way, so a single missing poll is not trusted - or after `TRACK_MAX_MINUTES` (45), whichever comes first, and
 the bot says which of the two happened.
 
 Limits: `MAX_TRACKS_PER_CHAT` (3) buses at a time per chat, and the same bus
