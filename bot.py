@@ -66,10 +66,10 @@ ALERT_CHOICES = (3, 5, 10)
 DEFAULT_ALERT_MINUTES = 3
 # The feed can report this late, so the alert fires that much earlier.
 FEED_LAG_MINUTES = 2
-# The feed drops a bus from its stop around its ETA whether or not it has
-# really arrived (a late bus vanishes while still on the way), so a missing
+# The feed drops a bus as soon as its ETA runs out, often while it is still a
+# few hundred metres away, and may bring it back with a new ETA. So a missing
 # bus is only declared arrived after being gone this long.
-MISSING_GRACE_MINUTES = 4
+MISSING_GRACE_MINUTES = 2
 
 # (chat_id, trip_id, vehicle_ref) -> state of every bus currently being followed.
 _tracks = {}
